@@ -12,3 +12,15 @@ export class UnauthorizedError extends Schema.TaggedError<UnauthorizedError>()(
   {},
   { httpApiStatus: 401 },
 ) {}
+
+export class VehicleError extends Schema.TaggedError<VehicleError>()(
+  "VehicleError",
+  {
+    message: Schema.String,
+    /** HTTP status returned by Hyundai; absent when no response was received. */
+    status: Schema.optionalKey(Schema.Number),
+    /** Hyundai's own error code, such as `HT_534`. */
+    code: Schema.optionalKey(Schema.String),
+  },
+  { httpApiStatus: 502 },
+) {}

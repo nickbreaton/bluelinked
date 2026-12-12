@@ -1,8 +1,8 @@
 import { FetchHttpClient } from "effect/http";
 import { HttpApi, HttpApiBuilder, HttpApiEndpoint, HttpApiGroup } from "effect/http-api";
 
-import { Effect, Layer, pipe } from "effect";
-import { Result } from "./lib/responses";
+import { Effect, Layer } from "effect";
+import { Result, VehicleError } from "./lib/responses";
 import { BlueLinkyService, SeatTemperature } from "./services/BlueLinkyService";
 import { AuthorizationMiddleware, AuthorizationMiddlewareLive } from "./middleware/authorization";
 
@@ -12,10 +12,10 @@ class BaseApi extends HttpApiGroup.make("base") // ↩
   .add(HttpApiEndpoint.get("root", "/", { success: Result })) {}
 
 class AuthorizedApi extends HttpApiGroup.make("authorized")
-  .add(HttpApiEndpoint.post("ping", "/ping", { success: Result }))
-  .add(HttpApiEndpoint.post("start", "/start", { success: Result }))
-  .add(HttpApiEndpoint.post("lock", "/lock", { success: Result }))
-  .add(HttpApiEndpoint.post("lights", "/lights", { success: Result }))
+  .add(HttpApiEndpoint.post("ping", "/ping", { success: Result, error: VehicleError }))
+  .add(HttpApiEndpoint.post("start", "/start", { success: Result, error: VehicleError }))
+  .add(HttpApiEndpoint.post("lock", "/lock", { success: Result, error: VehicleError }))
+  .add(HttpApiEndpoint.post("lights", "/lights", { success: Result, error: VehicleError }))
   .middleware(AuthorizationMiddleware) {}
 
 export class AppApi extends HttpApi.make("AppApi") // ↩
@@ -56,22 +56,18 @@ const LockLive = ({ lock }: BlueLinkyService["Service"]) =>
 
 const LightsLive = ({ lights }: BlueLinkyService["Service"]) =>
   Effect.fn("lights")(function* () {
-    yield* lights().pipe(Effect.orDie);
+    yield* lights();
     return Result.Success;
   });
 
 const StartLive = ({ start }: BlueLinkyService["Service"]) =>
   Effect.fn("start")(function* () {
-    yield* pipe(
-      start({
-        airTemperature: 74,
-        defrost: true,
-        driverSeatHeater: SeatTemperature.High,
-        passengerSeatHeater: SeatTemperature.Low,
-      }),
-      Effect.orDie,
-    );
-
+    yield* start({
+      airTemperature: 74,
+      defrost: true,
+      driverSeatHeater: SeatTemperature.High,
+      passengerSeatHeater: SeatTemperature.Low,
+    });
     return Result.Success;
   });
 

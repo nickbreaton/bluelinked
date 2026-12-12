@@ -1,15 +1,16 @@
 import { it, expect } from "@effect/vitest";
-import { ConfigProvider, Effect, Layer } from "effect";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { Cause, ConfigProvider, Effect, Exit, Fiber, Layer } from "effect";
+import { TestClock } from "effect/testing";
+import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 import { BlueLinkyService, SeatTemperature } from "./BlueLinkyService";
-import { vi } from "vitest";
+import { beforeEach, vi } from "vitest";
 import { BlueLinky } from "bluelinky";
 
 const mocks = vi.hoisted(() => {
   const vehicle = {
     vin: vi.fn().mockReturnValue("VIN"),
     location: vi.fn().mockResolvedValue({}),
-    lock: vi.fn().mockResolvedValue("success"),
+    lock: vi.fn().mockResolvedValue("Lock successful"),
     getDefaultHeaders: vi.fn(() => ({ "X-Bluelink-Header": "1" })),
     userConfig: {
       username: "test-user",
@@ -19,10 +20,15 @@ const mocks = vi.hoisted(() => {
     },
   };
   return {
-    login: vi.fn().mockResolvedValue("success"),
+    login: vi.fn().mockResolvedValue("login good"),
     getVehicles: vi.fn(async () => [vehicle]),
     vehicle,
-    request: vi.fn((req) => Effect.succeed(HttpClientResponse.fromWeb(req, new Response("asd")))),
+    request: vi.fn(
+      (
+        req: HttpClientRequest.HttpClientRequest,
+      ): Effect.Effect<HttpClientResponse.HttpClientResponse, HttpClientError.HttpClientError> =>
+        Effect.succeed(HttpClientResponse.fromWeb(req, new Response("asd"))),
+    ),
   };
 });
 
@@ -33,6 +39,8 @@ vi.mock("bluelinky", () => {
     }),
   };
 });
+
+beforeEach(() => vi.clearAllMocks());
 
 const mockLayer = BlueLinkyService.layer.pipe(
   Layer.provide(
@@ -90,10 +98,12 @@ it.effect("can remote start", () =>
       passengerSeatHeater: SeatTemperature.Low,
     });
 
-    const request: HttpClientRequest.HttpClientRequest = mocks.request.mock.lastCall?.[0];
+    const request = mocks.request.mock.lastCall![0];
 
     expect(request.url).toEqual("https://api.telematics.hyundaiusa.com/ac/v2/rcs/rsc/start");
-    expect(request.headers).toEqual(expect.objectContaining({ "x-bluelink-header": "1", "content-type": "application/json" }));
+    expect(request.headers).toEqual(
+      expect.objectContaining({ "x-bluelink-header": "1", "content-type": "application/json" }),
+    );
   }).pipe(Effect.provide(mockLayer)),
 );
 
@@ -113,10 +123,12 @@ it.effect("flashes lights using the lights-only endpoint", () =>
 
     yield* lights();
 
-    const request: HttpClientRequest.HttpClientRequest = mocks.request.mock.lastCall?.[0];
+    const request = mocks.request.mock.lastCall![0];
     expect(request.method).toBe("POST");
     expect(request.url).toBe("https://api.telematics.hyundaiusa.com/ac/v2/rcs/rhl/light");
-    expect(request.headers).toEqual(expect.objectContaining({ "x-bluelink-header": "1", "content-type": "application/json" }));
+    expect(request.headers).toEqual(
+      expect.objectContaining({ "x-bluelink-header": "1", "content-type": "application/json" }),
+    );
     expect(request.body._tag).toBe("Uint8Array");
     if (request.body._tag === "Uint8Array") {
       expect(JSON.parse(new TextDecoder().decode(request.body.body))).toEqual({
@@ -124,5 +136,111 @@ it.effect("flashes lights using the lights-only endpoint", () =>
         vin: "VIN",
       });
     }
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+const rejection = JSON.stringify({
+  errorCode: 502,
+  errorSubCode: "HT_534",
+  errorMessage: "Please try again later.",
+});
+const hyundaiError = { _tag: "VehicleError", message: "Please try again later.", code: "HT_534" };
+
+const respond = (status: number, body: string) => (req: HttpClientRequest.HttpClientRequest) =>
+  Effect.succeed(HttpClientResponse.fromWeb(req, new Response(body, { status })));
+
+/** Runs an effect to its error (or undefined), skipping past the pause before a retry. */
+const outcome = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+  Effect.gen(function* () {
+    const fiber = yield* Effect.forkChild(Effect.match(effect, { onFailure: (e) => e, onSuccess: () => undefined }));
+    yield* TestClock.adjust("1 second");
+    return yield* Fiber.join(fiber);
+  });
+
+it.effect("retries a failed lock once", () =>
+  Effect.gen(function* () {
+    const { lock } = yield* BlueLinkyService;
+    mocks.vehicle.lock.mockResolvedValueOnce("Something went wrong!");
+
+    expect(yield* outcome(lock())).toBeUndefined();
+    expect(mocks.vehicle.lock).toHaveBeenCalledTimes(2);
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+it.effect("reports a lock that fails twice", () =>
+  Effect.gen(function* () {
+    const { lock } = yield* BlueLinkyService;
+    mocks.vehicle.lock.mockResolvedValueOnce("Something went wrong!").mockResolvedValueOnce("Something went wrong!");
+
+    expect(yield* outcome(lock())).toMatchObject({ _tag: "VehicleError", message: "Something went wrong!" });
+    expect(mocks.vehicle.lock).toHaveBeenCalledTimes(2);
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+it.effect("dies on an unknown lock result", () =>
+  Effect.gen(function* () {
+    const { lock } = yield* BlueLinkyService;
+    mocks.vehicle.lock.mockResolvedValueOnce("Locked?");
+
+    const exit = yield* Effect.exit(lock());
+    expect(Exit.isFailure(exit) && Cause.hasDies(exit.cause)).toBe(true);
+    expect(mocks.vehicle.lock).toHaveBeenCalledOnce();
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+it.effect("reports a rejected command without retrying", () =>
+  Effect.gen(function* () {
+    const { lights } = yield* BlueLinkyService;
+    mocks.request.mockImplementationOnce(respond(400, rejection));
+
+    expect(yield* outcome(lights())).toMatchObject({ ...hyundaiError, status: 400 });
+    expect(mocks.request).toHaveBeenCalledOnce();
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+it.effect("gives up after one retry", () =>
+  Effect.gen(function* () {
+    const { lights } = yield* BlueLinkyService;
+    mocks.request.mockImplementationOnce(respond(503, "")).mockImplementationOnce(respond(502, rejection));
+
+    expect(yield* outcome(lights())).toMatchObject({ ...hyundaiError, status: 502 });
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+it.effect("retries when Hyundai cannot be reached", () =>
+  Effect.gen(function* () {
+    const { lights } = yield* BlueLinkyService;
+    mocks.request.mockImplementationOnce((request) =>
+      Effect.fail(new HttpClientError.HttpClientError({ reason: new HttpClientError.TransportError({ request }) })),
+    );
+
+    expect(yield* outcome(lights())).toBeUndefined();
+    expect(mocks.request).toHaveBeenCalledTimes(2);
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+it.effect("reports a login failure without retrying", () =>
+  Effect.gen(function* () {
+    const { lock } = yield* BlueLinkyService;
+    // the shape bluelinky throws: a wrapper whose `source` is the HTTP error
+    mocks.login.mockRejectedValueOnce(
+      Object.assign(new Error("wrapped"), { source: { statusCode: 401, body: JSON.parse(rejection) } }),
+    );
+
+    expect(yield* outcome(lock())).toMatchObject({ ...hyundaiError, status: 401 });
+    expect(mocks.login).toHaveBeenCalledOnce();
+    expect(mocks.vehicle.lock).not.toHaveBeenCalled();
+  }).pipe(Effect.provide(mockLayer)),
+);
+
+it.effect("retries an unsuccessful login once", () =>
+  Effect.gen(function* () {
+    const { lock } = yield* BlueLinkyService;
+    mocks.login.mockResolvedValueOnce("login bad").mockResolvedValueOnce("login bad");
+
+    expect(yield* outcome(lock())).toMatchObject({ _tag: "VehicleError", message: "BlueLink login failed" });
+    expect(mocks.login).toHaveBeenCalledTimes(2);
+    expect(mocks.vehicle.lock).not.toHaveBeenCalled();
   }).pipe(Effect.provide(mockLayer)),
 );

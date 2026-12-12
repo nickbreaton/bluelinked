@@ -2,6 +2,7 @@ import { ConfigProvider, Effect, Layer } from "effect";
 import { HttpRouter, HttpServer } from "effect/http";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 import { AppApiHandlers } from "./router";
+import { VehicleError } from "./lib/responses";
 import { BlueLinkyService, SeatTemperature } from "./services/BlueLinkyService";
 
 const fetchLocation = vi.fn(() =>
@@ -13,13 +14,15 @@ const fetchLocation = vi.fn(() =>
     heading: 0,
   }),
 );
-const start = vi.fn(() => Effect.succeed(undefined));
-const lock = vi.fn(() => Effect.succeed(undefined));
-const lights = vi.fn(() => Effect.succeed(undefined));
+const start = vi.fn((): Effect.Effect<void, VehicleError> => Effect.succeed(undefined));
+const lock = vi.fn((): Effect.Effect<void, VehicleError> => Effect.succeed(undefined));
+const lights = vi.fn((): Effect.Effect<void, VehicleError> => Effect.succeed(undefined));
 
 const { handler, dispose } = HttpRouter.toWebHandler(
   AppApiHandlers.pipe(
-    Layer.provide(Layer.succeed(BlueLinkyService, { fetchLocation: Effect.suspend(fetchLocation), start, lock, lights })),
+    Layer.provide(
+      Layer.succeed(BlueLinkyService, { fetchLocation: Effect.suspend(fetchLocation), start, lock, lights }),
+    ),
     Layer.provide(ConfigProvider.layer(ConfigProvider.fromUnknown({ SHARED_SECRET: "test-secret" }))),
     Layer.provide(HttpServer.layerServices),
   ),
@@ -68,4 +71,18 @@ it("runs authenticated ping, start, lock, and lights handlers", async () => {
     driverSeatHeater: SeatTemperature.High,
     passengerSeatHeater: SeatTemperature.Low,
   });
+});
+
+it.each([
+  ["/start", start],
+  ["/lock", lock],
+  ["/lights", lights],
+])("returns Hyundai's error from %s", async (path, command) => {
+  const error = { message: "Please try again later.", status: 502, code: "HT_534" };
+  command.mockReturnValueOnce(Effect.fail(new VehicleError(error)));
+  const response = await handler(
+    new Request(`http://localhost${path}`, { method: "POST", headers: { Authorization: "Bearer test-secret" } }),
+  );
+  expect(response.status).toBe(502);
+  expect(await response.json()).toEqual({ _tag: "VehicleError", ...error });
 });
