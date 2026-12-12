@@ -163,7 +163,8 @@ const make = Effect.gen(function* () {
           };
           const response = yield* Effect.tryPromise({
             try: () =>
-              transport._request("/ac/v2/rcs/rdo/off", {
+              // _request inserts the slash between the base URL and this path.
+              transport._request("ac/v2/rcs/rdo/off", {
                 method: "POST",
                 headers: transport.getDefaultHeaders(),
                 body: new URLSearchParams({

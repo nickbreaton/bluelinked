@@ -113,7 +113,7 @@ it.effect("can lock the vehicle", () =>
 
     yield* lock();
 
-    expect(mocks.vehicle._request).toHaveBeenCalledWith("/ac/v2/rcs/rdo/off", {
+    expect(mocks.vehicle._request).toHaveBeenCalledWith("ac/v2/rcs/rdo/off", {
       method: "POST",
       headers: { "X-Bluelink-Header": "1" },
       body: "userName=test-user&vin=VIN",
