@@ -44,7 +44,6 @@ const ResultFromLiterals = <const S extends string, const F extends string>(succ
   );
 
 const LoginResult = ResultFromLiterals("login good", "login bad");
-const LockResult = ResultFromLiterals("Lock successful", "Something went wrong!");
 
 /** Retries a temporary failure once, after a short pause. */
 const retryOnce = <A, R>(effect: Effect.Effect<A, VehicleError, R>) =>
@@ -156,9 +155,27 @@ const make = Effect.gen(function* () {
       yield* Effect.logInfo("Sending lock request");
       yield* pipe(
         Effect.gen(function* () {
-          const response = yield* Effect.tryPromise({ try: () => vehicle.lock(), catch: fromThrown });
-          const result = yield* Schema.decodeUnknownEffect(LockResult)(response).pipe(Effect.orDie);
-          yield* Effect.fromResult(result).pipe(Effect.mapError((message) => new VehicleError({ message })));
+          // BlueLinky's lock() discards non-200 responses. Use its US transport to retain token refresh.
+          const transport = vehicle as unknown as {
+            getDefaultHeaders(): Record<string, string>;
+            _request(path: string, options: { method: "POST"; headers: Record<string, string>; body: string }):
+              Promise<{ statusCode: number; body: unknown }>;
+          };
+          const response = yield* Effect.tryPromise({
+            try: () =>
+              transport._request("/ac/v2/rcs/rdo/off", {
+                method: "POST",
+                headers: transport.getDefaultHeaders(),
+                body: new URLSearchParams({
+                  userName: vehicle.userConfig.username ?? "",
+                  vin: vehicle.vehicleConfig.vin,
+                }).toString(),
+              }),
+            catch: fromThrown,
+          });
+          if (response.statusCode !== 200) {
+            return yield* Effect.fail(fromRejection(response.statusCode, response.body));
+          }
         }),
         retryOnce,
       );
